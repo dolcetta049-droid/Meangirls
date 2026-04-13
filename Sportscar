@@ -1,0 +1,765 @@
+--[[
+    PASTEL PET SPAWNER – Exact layout as in the image
+    - Title: "@8rzp on discord"
+    - Pet Name text box
+    - Quick Select Pet dropdown (high-tier pets)
+    - Modifiers: F, R, N, M
+    - Buttons: Spawn Pet, Spawn x10, Spawn x100, Spawn ALL High Tiers, Delete Spawned Pets
+    - Scale slider (50%–150%)
+    - Draggable window with lock toggle (🔓/🔒)
+    - White background, round corners, pastel colors, no outlines
+    - Full pet spawning, equipping, riding, flying, neon/mega neon visuals
+]]
+
+local TweenService = game:GetService('TweenService')
+local Players = game:GetService('Players')
+local LocalPlayer = Players.LocalPlayer
+local ReplicatedStorage = game:GetService('ReplicatedStorage')
+local HttpService = game:GetService('HttpService')
+
+-- ========================= HELPER FUNCTIONS =========================
+local function copyTable(original)
+    local copy = {}
+    for k, v in pairs(original) do
+        if type(v) == "table" then copy[k] = copyTable(v) else copy[k] = v end
+    end
+    return copy
+end
+
+-- ========================= LOAD GAME MODULES =========================
+local Fsys = require(ReplicatedStorage:WaitForChild('Fsys'))
+local clientData = Fsys.load('ClientData')
+local items = Fsys.load('KindDB')
+local downloader = Fsys.load('DownloadClient')
+local petRigs = Fsys.load('new:PetRigs')
+local animationManager = Fsys.load('AnimationManager')
+local InventoryDB = Fsys.load('InventoryDB')
+
+-- ========================= PET SPAWNING CORE =========================
+local petModels = {}
+local pets = {}
+local equippedPet = nil
+local mountedPet = nil
+local currentMountTrack = nil
+local spawnedPetIds = {}   -- track pets spawned by this script
+
+local function getUniqueId() return HttpService:GenerateGUID(false) end
+
+local function updateData(key, modifier)
+    local data = clientData.get(key)
+    local newData = copyTable(data)
+    modifier(newData)
+    clientData.predict(key, newData)
+end
+
+local function getPetModel(kind)
+    if petModels[kind] then return petModels[kind] end
+    local streamed = downloader.promise_download_copy('Pets', kind):expect()
+    petModels[kind] = streamed
+    return streamed
+end
+
+local function neonify(model, entry)
+    local petModel = model:FindFirstChild('PetModel')
+    if not petModel then return end
+    for neonPart, config in pairs(entry.neon_parts) do
+        local part = petRigs.get(petModel).get_geo_part(petModel, neonPart)
+        if part then
+            part.Material = config.Material
+            part.Color = config.Color
+        end
+    end
+end
+
+local function createPet(id, properties)
+    local uniqueId = getUniqueId()
+    local item = items[id]
+    if not item then warn("Pet ID not found: " .. id) return nil end
+    local newPet = {
+        unique = uniqueId,
+        category = "pets",
+        id = id,
+        kind = item.kind,
+        newness_order = math.random(1, 900000),
+        properties = properties or {},
+    }
+    local inventory = clientData.get("inventory")
+    inventory.pets[uniqueId] = newPet
+    pets[uniqueId] = { data = newPet, model = nil }
+    table.insert(spawnedPetIds, uniqueId)
+    return newPet
+end
+
+-- Pet wrapper & state management (simplified)
+local function addPetWrapper(wrapper)
+    updateData("pet_char_wrappers", function(wrappers)
+        wrapper.unique = #wrappers + 1
+        wrapper.index = #wrappers + 1
+        wrappers[#wrappers + 1] = wrapper
+    end)
+end
+
+local function addPetState(state)
+    updateData("pet_state_managers", function(states)
+        states[#states + 1] = state
+    end)
+end
+
+local function findIndex(array, predicate)
+    for i, v in ipairs(array) do if predicate(v, i) then return i end end
+    return nil
+end
+
+local function removePetWrapper(uniqueId)
+    updateData("pet_char_wrappers", function(wrappers)
+        local idx = findIndex(wrappers, function(w) return w.pet_unique == uniqueId end)
+        if not idx then return end
+        table.remove(wrappers, idx)
+        for i, w in ipairs(wrappers) do w.unique = i; w.index = i end
+    end)
+end
+
+local function clearPetState(uniqueId)
+    local pet = pets[uniqueId]
+    if not pet or not pet.model then return end
+    updateData("pet_state_managers", function(states)
+        local idx = findIndex(states, function(s) return s.char == pet.model end)
+        if not idx then return end
+        states[idx] = copyTable(states[idx])
+        states[idx].states = {}
+    end)
+end
+
+local function setPetState(uniqueId, stateId)
+    local pet = pets[uniqueId]
+    if not pet or not pet.model then return end
+    updateData("pet_state_managers", function(states)
+        local idx = findIndex(states, function(s) return s.char == pet.model end)
+        if not idx then return end
+        states[idx] = copyTable(states[idx])
+        states[idx].states = { { id = stateId } }
+    end)
+end
+
+local function clearPlayerState()
+    updateData("state_manager", function(state)
+        state.states = {}
+        state.is_sitting = false
+    end)
+end
+
+local function setPlayerState(stateId)
+    updateData("state_manager", function(state)
+        state.states = { { id = stateId } }
+        state.is_sitting = true
+    end)
+end
+
+local function attachPlayerToPet(pet)
+    local char = LocalPlayer.Character
+    if not char or not char.PrimaryPart then return false end
+    local ridePos = pet:FindFirstChild("RidePosition", true)
+    if not ridePos then return false end
+    local att = Instance.new("Attachment")
+    att.Parent = ridePos
+    att.Position = Vector3.new(0, 1.237, 0)
+    att.Name = "SourceAttachment"
+    local constraint = Instance.new("RigidConstraint")
+    constraint.Name = "StateConnection"
+    constraint.Attachment0 = att
+    constraint.Attachment1 = char.PrimaryPart.RootAttachment
+    constraint.Parent = char
+    return true
+end
+
+local function unmount(uniqueId)
+    local pet = pets[uniqueId]
+    if not pet or not pet.model then return end
+    if currentMountTrack then currentMountTrack:Stop(); currentMountTrack:Destroy() end
+    local att = pet.model:FindFirstChild("SourceAttachment", true)
+    if att then att:Destroy() end
+    if LocalPlayer.Character then
+        for _, part in pairs(LocalPlayer.Character:GetDescendants()) do
+            if part:IsA("BasePart") and part:GetAttribute("HaveMass") then
+                part.Massless = false
+            end
+        end
+    end
+    clearPetState(uniqueId)
+    clearPlayerState()
+    pet.model:ScaleTo(1)
+    mountedPet = nil
+end
+
+local function mount(uniqueId, playerState, petState)
+    local pet = pets[uniqueId]
+    if not pet or not pet.model then return end
+    local char = LocalPlayer.Character
+    if not char or not char.PrimaryPart then return end
+    mountedPet = uniqueId
+    setPetState(uniqueId, petState)
+    setPlayerState(playerState)
+    pet.model:ScaleTo(2)
+    attachPlayerToPet(pet.model)
+    currentMountTrack = char.Humanoid.Animator:LoadAnimation(animationManager.get_track("PlayerRidingPet"))
+    char.Humanoid.Sit = true
+    for _, part in pairs(char:GetDescendants()) do
+        if part:IsA("BasePart") and not part.Massless then
+            part.Massless = true
+            part:SetAttribute("HaveMass", true)
+        end
+    end
+    currentMountTrack:Play()
+end
+
+local function fly(uniqueId) mount(uniqueId, "PlayerFlyingPet", "PetBeingFlown") end
+local function ride(uniqueId) mount(uniqueId, "PlayerRidingPet", "PetBeingRidden") end
+
+local function unequip(item)
+    local pet = pets[item.unique]
+    if not pet or not pet.model then return end
+    unmount(item.unique)
+    removePetWrapper(item.unique)
+    pet.model:Destroy()
+    pet.model = nil
+    equippedPet = nil
+end
+
+local function equip(item)
+    if item.category ~= "pets" then return end
+    if equippedPet then unequip(equippedPet) end
+    local petModel = getPetModel(item.kind):Clone()
+    petModel.Parent = workspace
+    pets[item.unique].model = petModel
+    if item.properties.neon or item.properties.mega_neon then
+        neonify(petModel, items[item.kind])
+    end
+    equippedPet = item
+    addPetWrapper({
+        char = petModel,
+        mega_neon = item.properties.mega_neon,
+        neon = item.properties.neon,
+        player = LocalPlayer,
+        entity_controller = LocalPlayer,
+        controller = LocalPlayer,
+        rp_name = item.properties.rp_name or "",
+        pet_trick_level = item.properties.pet_trick_level,
+        pet_unique = item.unique,
+        pet_id = item.id,
+        location = { full_destination_id = "housing", destination_id = "housing", house_owner = LocalPlayer },
+        pet_progression = { age = math.random(1,900000), percentage = math.random(0.01,0.99) },
+        are_colors_sealed = false,
+        is_pet = true,
+    })
+    addPetState({
+        char = petModel,
+        player = LocalPlayer,
+        store_key = "pet_state_managers",
+        is_sitting = false,
+        chars_connected_to_me = {},
+        states = {},
+    })
+end
+
+local function GetPetByName(name)
+    for _, v in pairs(InventoryDB.pets) do
+        if v.name:lower() == name:lower() then return v.id end
+    end
+    return false
+end
+
+-- Delete spawned pets
+local function deletePetById(uniqueId)
+    local pet = pets[uniqueId]
+    if not pet then return end
+    if equippedPet and equippedPet.unique == uniqueId then unequip(equippedPet) end
+    if mountedPet == uniqueId then unmount(uniqueId) end
+    local inventory = clientData.get("inventory")
+    if inventory.pets[uniqueId] then inventory.pets[uniqueId] = nil end
+    removePetWrapper(uniqueId)
+    updateData("pet_state_managers", function(states)
+        local idx = findIndex(states, function(s) return s.char == pet.model end)
+        if idx then table.remove(states, idx) end
+    end)
+    if pet.model then pet.model:Destroy() end
+    pets[uniqueId] = nil
+end
+
+local function deleteAllSpawnedPets()
+    for _, id in ipairs(spawnedPetIds) do deletePetById(id) end
+    spawnedPetIds = {}
+    game.StarterGui:SetCore("SendNotification", { Title = "Deleted", Text = "All spawned pets removed.", Duration = 3 })
+end
+
+-- High-tier pets list
+local highTierPets = {
+    "Shadow Dragon", "Giant Panda", "Cryptid", "Bat Dragon", "Frost Dragon",
+    "Giraffe", "Owl", "Parrot", "Crow", "Evil Unicorn", "Arctic Reindeer",
+    "Hedgehog", "Dalmatian", "Turtle", "Kangaroo", "Lion", "Elephant", "Rhino",
+    "Chocolate Chip Bat Dragon", "Cow", "Blazing Lion", "African Wild Dog",
+    "Flamingo", "Diamond Butterfly", "Mini Pig", "Caterpillar", "Albino Monkey",
+    "Candyfloss Chick", "Pelican", "Blue Dog", "Pink Cat", "Haetae",
+    "Peppermint Penguin", "Winged Tiger", "Sugar Glider", "Shark Puppy", "Goat",
+    "Sheeeeep", "Lion Cub", "Nessie", "Frostbite Bear", "Balloon Unicorn",
+    "Honey Badger", "Hot Doggo", "Crocodile", "Hare", "Ram", "Yeti", "Meetkat",
+    "Jellyfish", "Happy Clown", "Orchid Butterfly", "Many Mackerel",
+    "Strawberry Shortcake Bat Dragon", "Zombie Buffalo", "Fairy Bat Dragon",
+}
+
+-- ========================= GUI =========================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "PastelPetSpawner"
+screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 380, 0, 520)
+mainFrame.Position = UDim2.new(0.5, -190, 0.4, -260)
+mainFrame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+mainFrame.BackgroundTransparency = 0
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = screenGui
+
+local uiCorner = Instance.new("UICorner")
+uiCorner.CornerRadius = UDim.new(0, 12)
+uiCorner.Parent = mainFrame
+
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = 1
+uiScale.Parent = mainFrame
+
+-- Title
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, 0, 0, 40)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "@8rzp on discord"
+titleLabel.Font = Enum.Font.FredokaOne
+titleLabel.TextSize = 22
+titleLabel.TextColor3 = Color3.fromRGB(80, 80, 100)
+titleLabel.Parent = mainFrame
+
+-- Pet Name row
+local petNameLabel = Instance.new("TextLabel")
+petNameLabel.Size = UDim2.new(0.3, 0, 0, 28)
+petNameLabel.Position = UDim2.new(0.05, 0, 0.1, 0)
+petNameLabel.BackgroundTransparency = 1
+petNameLabel.Text = "Pet Name"
+petNameLabel.Font = Enum.Font.FredokaOne
+petNameLabel.TextSize = 14
+petNameLabel.TextColor3 = Color3.fromRGB(60, 60, 80)
+petNameLabel.TextXAlignment = Enum.TextXAlignment.Left
+petNameLabel.Parent = mainFrame
+
+local petNameBox = Instance.new("TextBox")
+petNameBox.Size = UDim2.new(0.6, 0, 0, 32)
+petNameBox.Position = UDim2.new(0.35, 0, 0.095, 0)
+petNameBox.BackgroundColor3 = Color3.fromRGB(245, 245, 250)
+petNameBox.BackgroundTransparency = 0
+petNameBox.TextColor3 = Color3.fromRGB(40, 40, 50)
+petNameBox.TextSize = 14
+petNameBox.Font = Enum.Font.FredokaOne
+petNameBox.PlaceholderText = "Enter pet name"
+petNameBox.Text = ""
+petNameBox.ClearTextOnFocus = false
+petNameBox.BorderSizePixel = 0
+petNameBox.Parent = mainFrame
+
+local nameBoxCorner = Instance.new("UICorner")
+nameBoxCorner.CornerRadius = UDim.new(0, 8)
+nameBoxCorner.Parent = petNameBox
+
+-- Quick Select Pet (dropdown)
+local quickSelectLabel = Instance.new("TextLabel")
+quickSelectLabel.Size = UDim2.new(0.3, 0, 0, 28)
+quickSelectLabel.Position = UDim2.new(0.05, 0, 0.19, 0)
+quickSelectLabel.BackgroundTransparency = 1
+quickSelectLabel.Text = "Quick Select Pet"
+quickSelectLabel.Font = Enum.Font.FredokaOne
+quickSelectLabel.TextSize = 14
+quickSelectLabel.TextColor3 = Color3.fromRGB(60, 60, 80)
+quickSelectLabel.TextXAlignment = Enum.TextXAlignment.Left
+quickSelectLabel.Parent = mainFrame
+
+local quickSelectBtn = Instance.new("TextButton")
+quickSelectBtn.Size = UDim2.new(0.6, 0, 0, 32)
+quickSelectBtn.Position = UDim2.new(0.35, 0, 0.185, 0)
+quickSelectBtn.Text = "Choose a pet..."
+quickSelectBtn.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
+quickSelectBtn.BackgroundTransparency = 0
+quickSelectBtn.Font = Enum.Font.FredokaOne
+quickSelectBtn.TextColor3 = Color3.fromRGB(80, 80, 100)
+quickSelectBtn.TextSize = 14
+quickSelectBtn.BorderSizePixel = 0
+quickSelectBtn.Parent = mainFrame
+
+local quickSelectCorner = Instance.new("UICorner")
+quickSelectCorner.CornerRadius = UDim.new(0, 8)
+quickSelectCorner.Parent = quickSelectBtn
+
+local dropdownFrame = Instance.new("Frame")
+dropdownFrame.Size = UDim2.new(0.6, 0, 0, 200)
+dropdownFrame.Position = UDim2.new(0.35, 0, 0.22, 0)
+dropdownFrame.BackgroundColor3 = Color3.fromRGB(250, 250, 255)
+dropdownFrame.BackgroundTransparency = 0
+dropdownFrame.BorderSizePixel = 0
+dropdownFrame.Visible = false
+dropdownFrame.Parent = mainFrame
+
+local dropdownCorner = Instance.new("UICorner")
+dropdownCorner.CornerRadius = UDim.new(0, 8)
+dropdownCorner.Parent = dropdownFrame
+
+local dropdownList = Instance.new("ScrollingFrame")
+dropdownList.Size = UDim2.new(1, 0, 1, 0)
+dropdownList.BackgroundTransparency = 1
+dropdownList.BorderSizePixel = 0
+dropdownList.CanvasSize = UDim2.new(0, 0, 0, 0)
+dropdownList.ScrollBarThickness = 6
+dropdownList.Parent = dropdownFrame
+
+local dropdownLayout = Instance.new("UIListLayout")
+dropdownLayout.Padding = UDim.new(0, 2)
+dropdownLayout.Parent = dropdownList
+
+for _, petName in ipairs(highTierPets) do
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 30)
+    btn.Text = petName
+    btn.BackgroundColor3 = Color3.fromRGB(245, 245, 250)
+    btn.BackgroundTransparency = 0
+    btn.Font = Enum.Font.FredokaOne
+    btn.TextSize = 13
+    btn.TextColor3 = Color3.fromRGB(60, 60, 80)
+    btn.BorderSizePixel = 0
+    btn.Parent = dropdownList
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 4)
+    btnCorner.Parent = btn
+    btn.MouseButton1Click:Connect(function()
+        petNameBox.Text = petName
+        dropdownFrame.Visible = false
+    end)
+end
+dropdownLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    dropdownList.CanvasSize = UDim2.new(0, 0, 0, dropdownLayout.AbsoluteContentSize.Y)
+end)
+
+quickSelectBtn.MouseButton1Click:Connect(function()
+    dropdownFrame.Visible = not dropdownFrame.Visible
+end)
+mainFrame.MouseButton1Click:Connect(function() dropdownFrame.Visible = false end)
+
+-- Modifiers row
+local modifiersLabel = Instance.new("TextLabel")
+modifiersLabel.Size = UDim2.new(1, 0, 0, 25)
+modifiersLabel.Position = UDim2.new(0, 0, 0.28, 0)
+modifiersLabel.BackgroundTransparency = 1
+modifiersLabel.Text = "Modifiers"
+modifiersLabel.Font = Enum.Font.FredokaOne
+modifiersLabel.TextSize = 14
+modifiersLabel.TextColor3 = Color3.fromRGB(60, 60, 80)
+modifiersLabel.Parent = mainFrame
+
+local activeFlags = { F = false, R = false, N = false, M = false }
+local flagButtons = {}
+local flags = {"F","R","N","M"}
+local flagBtnWidth = 0.18
+local flagSpacing = 0.07
+local flagTotalWidth = #flags * flagBtnWidth + (#flags-1) * flagSpacing
+local flagStartX = (1 - flagTotalWidth) / 2
+
+for i, f in ipairs(flags) do
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(flagBtnWidth, 0, 0, 32)
+    btn.Position = UDim2.new(flagStartX + (flagBtnWidth+flagSpacing)*(i-1), 0, 0.33, 0)
+    btn.Text = f
+    btn.BackgroundColor3 = Color3.fromRGB(250, 240, 230)
+    btn.BackgroundTransparency = 0
+    btn.Font = Enum.Font.FredokaOne
+    btn.TextColor3 = Color3.fromRGB(80, 80, 100)
+    btn.TextSize = 18
+    btn.BorderSizePixel = 0
+    btn.Parent = mainFrame
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 8)
+    btnCorner.Parent = btn
+    local origColor = btn.BackgroundColor3
+    flagButtons[f] = btn
+    btn.MouseButton1Click:Connect(function()
+        if f == "M" and activeFlags.N then return end
+        if f == "N" and activeFlags.M then return end
+        activeFlags[f] = not activeFlags[f]
+        btn.BackgroundColor3 = activeFlags[f] and Color3.fromRGB(210,230,210) or origColor
+        -- update info display
+        local infoText = mainFrame:FindFirstChild("InfoText")
+        if infoText then
+            local activeList = {}
+            if activeFlags.M then table.insert(activeList, "Mega Neon") end
+            if activeFlags.N then table.insert(activeList, "Neon") end
+            if activeFlags.F then table.insert(activeList, "Fly") end
+            if activeFlags.R then table.insert(activeList, "Ride") end
+            infoText.Text = (#activeList > 0) and table.concat(activeList, " + ") or "Normal"
+        end
+    end)
+end
+
+-- Info display
+local infoBox = Instance.new("Frame")
+infoBox.Size = UDim2.new(0.85, 0, 0, 30)
+infoBox.Position = UDim2.new(0.075, 0, 0.415, 0)
+infoBox.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
+infoBox.BackgroundTransparency = 0
+infoBox.BorderSizePixel = 0
+infoBox.Parent = mainFrame
+local infoCorner = Instance.new("UICorner")
+infoCorner.CornerRadius = UDim.new(0, 8)
+infoCorner.Parent = infoBox
+
+local infoText = Instance.new("TextLabel")
+infoText.Name = "InfoText"
+infoText.Size = UDim2.new(1, 0, 1, 0)
+infoText.BackgroundTransparency = 1
+infoText.Font = Enum.Font.FredokaOne
+infoText.TextSize = 14
+infoText.TextColor3 = Color3.fromRGB(80, 80, 100)
+infoText.Text = "Normal"
+infoText.Parent = infoBox
+
+-- Spawn buttons row (Spawn Pet, Spawn x10, Spawn x100)
+local spawnY = 0.49
+local btnW = 0.28
+local btnSpacing = 0.04
+local startX = (1 - (btnW*3 + btnSpacing*2)) / 2
+
+local spawn1Btn = Instance.new("TextButton")
+spawn1Btn.Size = UDim2.new(btnW, 0, 0, 35)
+spawn1Btn.Position = UDim2.new(startX, 0, spawnY, 0)
+spawn1Btn.Text = "Spawn Pet"
+spawn1Btn.BackgroundColor3 = Color3.fromRGB(180, 210, 240)
+spawn1Btn.BackgroundTransparency = 0
+spawn1Btn.Font = Enum.Font.FredokaOne
+spawn1Btn.TextColor3 = Color3.fromRGB(40, 60, 90)
+spawn1Btn.TextSize = 14
+spawn1Btn.BorderSizePixel = 0
+spawn1Btn.Parent = mainFrame
+local spawn1Corner = Instance.new("UICorner")
+spawn1Corner.CornerRadius = UDim.new(0, 10)
+spawn1Corner.Parent = spawn1Btn
+
+local spawn10Btn = Instance.new("TextButton")
+spawn10Btn.Size = UDim2.new(btnW, 0, 0, 35)
+spawn10Btn.Position = UDim2.new(startX + btnW + btnSpacing, 0, spawnY, 0)
+spawn10Btn.Text = "Spawn x10"
+spawn10Btn.BackgroundColor3 = Color3.fromRGB(200, 230, 200)
+spawn10Btn.BackgroundTransparency = 0
+spawn10Btn.Font = Enum.Font.FredokaOne
+spawn10Btn.TextColor3 = Color3.fromRGB(50, 70, 50)
+spawn10Btn.TextSize = 14
+spawn10Btn.BorderSizePixel = 0
+spawn10Btn.Parent = mainFrame
+local spawn10Corner = Instance.new("UICorner")
+spawn10Corner.CornerRadius = UDim.new(0, 10)
+spawn10Corner.Parent = spawn10Btn
+
+local spawn100Btn = Instance.new("TextButton")
+spawn100Btn.Size = UDim2.new(btnW, 0, 0, 35)
+spawn100Btn.Position = UDim2.new(startX + (btnW+btnSpacing)*2, 0, spawnY, 0)
+spawn100Btn.Text = "Spawn x100"
+spawn100Btn.BackgroundColor3 = Color3.fromRGB(250, 240, 180)
+spawn100Btn.BackgroundTransparency = 0
+spawn100Btn.Font = Enum.Font.FredokaOne
+spawn100Btn.TextColor3 = Color3.fromRGB(80, 70, 40)
+spawn100Btn.TextSize = 14
+spawn100Btn.BorderSizePixel = 0
+spawn100Btn.Parent = mainFrame
+local spawn100Corner = Instance.new("UICorner")
+spawn100Corner.CornerRadius = UDim.new(0, 10)
+spawn100Corner.Parent = spawn100Btn
+
+-- Spawn ALL High Tiers
+local spawnAllBtn = Instance.new("TextButton")
+spawnAllBtn.Size = UDim2.new(0.6, 0, 0, 35)
+spawnAllBtn.Position = UDim2.new(0.2, 0, 0.6, 0)
+spawnAllBtn.Text = "Spawn ALL High Tiers"
+spawnAllBtn.BackgroundColor3 = Color3.fromRGB(230, 200, 240)
+spawnAllBtn.BackgroundTransparency = 0
+spawnAllBtn.Font = Enum.Font.FredokaOne
+spawnAllBtn.TextColor3 = Color3.fromRGB(70, 50, 80)
+spawnAllBtn.TextSize = 14
+spawnAllBtn.BorderSizePixel = 0
+spawnAllBtn.Parent = mainFrame
+local spawnAllCorner = Instance.new("UICorner")
+spawnAllCorner.CornerRadius = UDim.new(0, 10)
+spawnAllCorner.Parent = spawnAllBtn
+
+-- Delete Spawned Pets
+local deleteBtn = Instance.new("TextButton")
+deleteBtn.Size = UDim2.new(0.6, 0, 0, 35)
+deleteBtn.Position = UDim2.new(0.2, 0, 0.69, 0)
+deleteBtn.Text = "Delete Spawned Pets"
+deleteBtn.BackgroundColor3 = Color3.fromRGB(255, 210, 210)
+deleteBtn.BackgroundTransparency = 0
+deleteBtn.Font = Enum.Font.FredokaOne
+deleteBtn.TextColor3 = Color3.fromRGB(100, 50, 50)
+deleteBtn.TextSize = 14
+deleteBtn.BorderSizePixel = 0
+deleteBtn.Parent = mainFrame
+local deleteCorner = Instance.new("UICorner")
+deleteCorner.CornerRadius = UDim.new(0, 10)
+deleteCorner.Parent = deleteBtn
+
+-- Scale slider
+local scaleLabel = Instance.new("TextLabel")
+scaleLabel.Size = UDim2.new(0.3, 0, 0, 25)
+scaleLabel.Position = UDim2.new(0.05, 0, 0.8, 0)
+scaleLabel.BackgroundTransparency = 1
+scaleLabel.Text = "Scale:"
+scaleLabel.Font = Enum.Font.FredokaOne
+scaleLabel.TextSize = 14
+scaleLabel.TextColor3 = Color3.fromRGB(60, 60, 80)
+scaleLabel.TextXAlignment = Enum.TextXAlignment.Left
+scaleLabel.Parent = mainFrame
+
+local scaleValue = Instance.new("TextLabel")
+scaleValue.Size = UDim2.new(0.15, 0, 0, 25)
+scaleValue.Position = UDim2.new(0.35, 0, 0.8, 0)
+scaleValue.BackgroundTransparency = 1
+scaleValue.Text = "100%"
+scaleValue.Font = Enum.Font.FredokaOne
+scaleValue.TextSize = 14
+scaleValue.TextColor3 = Color3.fromRGB(60, 60, 80)
+scaleValue.TextXAlignment = Enum.TextXAlignment.Left
+scaleValue.Parent = mainFrame
+
+local scaleSlider = Instance.new("TextBox")
+scaleSlider.Size = UDim2.new(0.4, 0, 0, 30)
+scaleSlider.Position = UDim2.new(0.55, 0, 0.795, 0)
+scaleSlider.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
+scaleSlider.BackgroundTransparency = 0
+scaleSlider.Text = "100"
+scaleSlider.Font = Enum.Font.FredokaOne
+scaleSlider.TextSize = 14
+scaleSlider.TextColor3 = Color3.fromRGB(60, 60, 80)
+scaleSlider.BorderSizePixel = 0
+scaleSlider.Parent = mainFrame
+local sliderCorner = Instance.new("UICorner")
+sliderCorner.CornerRadius = UDim.new(0, 8)
+sliderCorner.Parent = scaleSlider
+
+scaleSlider:GetPropertyChangedSignal("Text"):Connect(function()
+    local val = tonumber(scaleSlider.Text)
+    if val then
+        val = math.clamp(val, 50, 150)
+        scaleSlider.Text = tostring(val)
+        uiScale.Scale = val / 100
+        scaleValue.Text = val .. "%"
+    else
+        scaleSlider.Text = "100"
+        uiScale.Scale = 1
+        scaleValue.Text = "100%"
+    end
+end)
+
+-- ========================= SPAWN LOGIC =========================
+local function spawnPetWithCurrentFlags(petId, count)
+    if not petId then return false end
+    for i = 1, count do
+        if activeFlags.M then
+            createPet(petId, { pet_trick_level = math.random(1,5), mega_neon = true, rideable = activeFlags.R, flyable = activeFlags.F, age = math.random(1,900000), ailments_completed = 0, rp_name = "" })
+        elseif activeFlags.N then
+            createPet(petId, { pet_trick_level = math.random(0,5), neon = true, rideable = activeFlags.R, flyable = activeFlags.F, age = math.random(1,900000), ailments_completed = 0, rp_name = "" })
+        else
+            createPet(petId, { pet_trick_level = math.random(1,5), neon = false, mega_neon = false, rideable = activeFlags.R, flyable = activeFlags.F, age = math.random(1,900000), ailments_completed = 0, rp_name = "" })
+        end
+    end
+    return true
+end
+
+spawn1Btn.MouseButton1Click:Connect(function()
+    local name = petNameBox.Text
+    if name == "" then game.StarterGui:SetCore("SendNotification", { Title = "Error", Text = "Please enter a pet name!", Duration = 3 }) return end
+    local id = GetPetByName(name)
+    if not id then game.StarterGui:SetCore("SendNotification", { Title = "Error", Text = "Pet not found: " .. name, Duration = 3 }) return end
+    spawnPetWithCurrentFlags(id, 1)
+    game.StarterGui:SetCore("SendNotification", { Title = "Spawned", Text = "Spawned 1 " .. name, Duration = 3 })
+end)
+
+spawn10Btn.MouseButton1Click:Connect(function()
+    local name = petNameBox.Text
+    if name == "" then game.StarterGui:SetCore("SendNotification", { Title = "Error", Text = "Please enter a pet name!", Duration = 3 }) return end
+    local id = GetPetByName(name)
+    if not id then game.StarterGui:SetCore("SendNotification", { Title = "Error", Text = "Pet not found: " .. name, Duration = 3 }) return end
+    spawnPetWithCurrentFlags(id, 10)
+    game.StarterGui:SetCore("SendNotification", { Title = "Spawned", Text = "Spawned 10 " .. name, Duration = 3 })
+end)
+
+spawn100Btn.MouseButton1Click:Connect(function()
+    local name = petNameBox.Text
+    if name == "" then game.StarterGui:SetCore("SendNotification", { Title = "Error", Text = "Please enter a pet name!", Duration = 3 }) return end
+    local id = GetPetByName(name)
+    if not id then game.StarterGui:SetCore("SendNotification", { Title = "Error", Text = "Pet not found: " .. name, Duration = 3 }) return end
+    spawnPetWithCurrentFlags(id, 100)
+    game.StarterGui:SetCore("SendNotification", { Title = "Spawned", Text = "Spawned 100 " .. name, Duration = 3 })
+end)
+
+spawnAllBtn.MouseButton1Click:Connect(function()
+    local count = 0
+    for _, petName in ipairs(highTierPets) do
+        local id = GetPetByName(petName)
+        if id then spawnPetWithCurrentFlags(id, 1); count = count + 1 end
+    end
+    game.StarterGui:SetCore("SendNotification", { Title = "Spawned", Text = "Spawned " .. count .. " high-tier pets", Duration = 5 })
+end)
+
+deleteBtn.MouseButton1Click:Connect(function()
+    deleteAllSpawnedPets()
+end)
+
+-- ========================= DRAGGING (with lock toggle) =========================
+local draggingEnabled = true
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+local dragLockBtn = Instance.new("TextButton")
+dragLockBtn.Size = UDim2.new(0, 40, 0, 35)
+dragLockBtn.Position = UDim2.new(0.02, 0, 0.9, 0)
+dragLockBtn.Text = "🔓"
+dragLockBtn.BackgroundColor3 = Color3.fromRGB(230, 230, 240)
+dragLockBtn.BackgroundTransparency = 0
+dragLockBtn.Font = Enum.Font.SourceSansBold
+dragLockBtn.TextSize = 20
+dragLockBtn.BorderSizePixel = 0
+dragLockBtn.Parent = mainFrame
+local dragLockCorner = Instance.new("UICorner")
+dragLockCorner.CornerRadius = UDim.new(0, 8)
+dragLockCorner.Parent = dragLockBtn
+
+dragLockBtn.MouseButton1Click:Connect(function()
+    draggingEnabled = not draggingEnabled
+    dragLockBtn.Text = draggingEnabled and "🔓" or "🔒"
+end)
+
+mainFrame.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        if not draggingEnabled then return end
+        dragging = true
+        dragStart = input.Position
+        startPos = mainFrame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+mainFrame.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        mainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+-- Appearance animation
+local loadTween = TweenService:Create(mainFrame, TweenInfo.new(0.4, Enum.EasingStyle.Quad), { BackgroundTransparency = 0 })
+loadTween:Play()
